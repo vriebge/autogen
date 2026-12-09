@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import tempfile
 from collections.abc import AsyncGenerator
@@ -11,10 +12,15 @@ from autogen_agentchat.conditions import MaxMessageTermination, TextMentionTermi
 from autogen_agentchat.messages import (
     BaseAgentEvent,
     BaseChatMessage,
+    MessageFactory,
     TextMessage,
 )
+from autogen_agentchat.state import SelectorManagerState
 from autogen_agentchat.teams import RoundRobinGroupChat, SelectorGroupChat, Swarm
+from autogen_agentchat.teams._group_chat._selector_group_chat import SelectorGroupChatManager
 from autogen_core import AgentRuntime, SingleThreadedAgentRuntime
+from autogen_core.model_context import UnboundedChatCompletionContext
+from autogen_core.models import UserMessage
 from autogen_ext.code_executors.local import LocalCommandLineCodeExecutor
 from autogen_ext.models.replay import ReplayChatCompletionClient
 
@@ -490,6 +496,45 @@ async def test_selector_group_chat_nested_teams_save_load_state(runtime: AgentRu
     # Verify state was loaded correctly
     state2 = await outer_team2.save_state()
     assert state == state2
+
+
+@pytest.mark.asyncio
+async def test_selector_group_chat_manager_load_state_replaces_model_context() -> None:
+    model_context = UnboundedChatCompletionContext()
+    await model_context.add_message(UserMessage(content="stale context", source="user"))
+    manager = SelectorGroupChatManager(
+        name="selector",
+        group_topic_type="group",
+        output_topic_type="output",
+        participant_topic_types=["agent"],
+        participant_names=["agent"],
+        participant_descriptions=["agent"],
+        output_message_queue=asyncio.Queue(),
+        termination_condition=None,
+        max_turns=None,
+        message_factory=MessageFactory(),
+        model_client=ReplayChatCompletionClient([]),
+        selector_prompt="Select a speaker",
+        allow_repeated_speaker=False,
+        selector_func=None,
+        max_selector_attempts=3,
+        candidate_func=None,
+        emit_team_events=False,
+        model_context=model_context,
+    )
+    state = SelectorManagerState(
+        message_thread=[TextMessage(content="saved context", source="agent").dump()],
+        current_turn=1,
+        previous_speaker="agent",
+    ).model_dump()
+
+    await manager.load_state(state)
+    messages = await model_context.get_messages()
+    assert [message.content for message in messages] == ["saved context"]
+
+    await manager.load_state(state)
+    messages = await model_context.get_messages()
+    assert [message.content for message in messages] == ["saved context"]
 
 
 @pytest.mark.asyncio
