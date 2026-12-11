@@ -2,7 +2,7 @@ import asyncio
 import json
 import logging
 import os
-from typing import List, Sequence
+from typing import Any, List, Sequence, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -17,13 +17,14 @@ from autogen_core.models import (
     UserMessage,
 )
 from autogen_core.models._types import LLMMessage
-from autogen_core.tools import FunctionTool
+from autogen_core.tools import FunctionTool, ToolSchema
 from autogen_ext.models.anthropic import (
     AnthropicBedrockChatCompletionClient,
     AnthropicChatCompletionClient,
     BaseAnthropicChatCompletionClient,
     BedrockInfo,
 )
+from autogen_ext.models.anthropic._anthropic_client import convert_tools
 
 
 def _pass_function(input: str) -> str:
@@ -159,6 +160,120 @@ async def test_mock_tool_choice_none() -> None:
 
     # Check that tool_choice was not set when no tools are provided
     assert "tool_choice" not in call_args.kwargs
+
+
+@pytest.mark.asyncio
+async def test_configured_tool_choice_is_used_unless_overridden() -> None:
+    mock_client = AsyncMock()
+    mock_message = MagicMock()
+    mock_message.content = []
+    mock_message.usage.input_tokens = 10
+    mock_message.usage.output_tokens = 5
+    mock_message.stop_reason = "end_turn"
+    mock_message.model = "claude-3-haiku-20240307"
+    mock_client.messages.create.return_value = mock_message
+
+    client = AnthropicChatCompletionClient(
+        model="claude-3-haiku-20240307",
+        api_key="test-key",
+        tool_choice="none",
+    )
+    tool = FunctionTool(_pass_function, description="Process input text", name="process_text")
+    messages: List[LLMMessage] = [UserMessage(content="Hello there.", source="user")]
+
+    with patch.object(client, "_client", mock_client):
+        await client.create(messages=messages, tools=[tool])
+        assert mock_client.messages.create.call_args.kwargs["tool_choice"] == {"type": "none"}
+
+        await client.create(messages=messages, tools=[tool], tool_choice="auto")
+        assert mock_client.messages.create.call_args.kwargs["tool_choice"] == {"type": "auto"}
+
+
+@pytest.mark.asyncio
+async def test_configured_tool_choice_is_used_for_streaming() -> None:
+    mock_client = AsyncMock()
+
+    async def empty_stream() -> Any:
+        if False:
+            yield None
+
+    mock_client.messages.create.return_value = empty_stream()
+    client = AnthropicChatCompletionClient(
+        model="claude-3-haiku-20240307",
+        api_key="test-key",
+        tool_choice="none",
+    )
+    tool = FunctionTool(_pass_function, description="Process input text", name="process_text")
+    messages: List[LLMMessage] = [UserMessage(content="Hello there.", source="user")]
+
+    with patch.object(client, "_client", mock_client):
+        async for _ in client.create_stream(messages=messages, tools=[tool]):
+            pass
+
+    assert mock_client.messages.create.call_args.kwargs["tool_choice"] == {"type": "none"}
+
+
+@pytest.mark.asyncio
+async def test_configured_anthropic_tool_choice_mapping_is_preserved() -> None:
+    mock_client = AsyncMock()
+    mock_message = MagicMock()
+    mock_message.content = []
+    mock_message.usage.input_tokens = 10
+    mock_message.usage.output_tokens = 5
+    mock_message.stop_reason = "end_turn"
+    mock_message.model = "claude-3-haiku-20240307"
+    mock_client.messages.create.return_value = mock_message
+
+    client = AnthropicChatCompletionClient(
+        model="claude-3-haiku-20240307",
+        api_key="test-key",
+        tool_choice={"type": "auto", "disable_parallel_tool_use": True},
+    )
+    tool = FunctionTool(_pass_function, description="Process input text", name="process_text")
+    messages: List[LLMMessage] = [UserMessage(content="Hello there.", source="user")]
+
+    with patch.object(client, "_client", mock_client):
+        await client.create(messages=messages, tools=[tool])
+
+    assert mock_client.messages.create.call_args.kwargs["tool_choice"] == {
+        "type": "auto",
+        "disable_parallel_tool_use": True,
+    }
+
+
+def test_convert_tools_preserves_anthropic_schema_constraints() -> None:
+    schema = cast(
+        ToolSchema,
+        {
+            "name": "lookup_order",
+            "description": "Look up an order.",
+            "strict": True,
+            "parameters": {
+                "type": "object",
+                "properties": {"order": {"$ref": "#/$defs/Order"}},
+                "required": ["order"],
+                "additionalProperties": False,
+                "$defs": {"Order": {"type": "string"}},
+                "definitions": {"LegacyOrder": {"type": "string"}},
+            },
+        },
+    )
+
+    assert convert_tools([schema]) == [
+        {
+            "name": "lookup_order",
+            "description": "Look up an order.",
+            "strict": True,
+            "input_schema": {
+                "type": "object",
+                "properties": {"order": {"$ref": "#/$defs/Order"}},
+                "required": ["order"],
+                "additionalProperties": False,
+                "$defs": {"Order": {"type": "string"}},
+                "definitions": {"LegacyOrder": {"type": "string"}},
+            },
+        }
+    ]
 
 
 @pytest.mark.asyncio

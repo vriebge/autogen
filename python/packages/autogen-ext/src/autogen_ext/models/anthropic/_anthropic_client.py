@@ -150,7 +150,9 @@ def get_mime_type_from_image(image: Image) -> Literal["image/jpeg", "image/png",
         return "image/jpeg"
 
 
-def convert_tool_choice_anthropic(tool_choice: Tool | Literal["auto", "required", "none"]) -> Any:
+def convert_tool_choice_anthropic(
+    tool_choice: Tool | Literal["auto", "required", "any", "none"] | Mapping[str, Any],
+) -> Any:
     """Convert tool_choice parameter to Anthropic API format.
 
     Args:
@@ -165,8 +167,11 @@ def convert_tool_choice_anthropic(tool_choice: Tool | Literal["auto", "required"
     if tool_choice == "auto":
         return {"type": "auto"}
 
-    if tool_choice == "required":
+    if tool_choice == "required" or tool_choice == "any":
         return {"type": "any"}  # Anthropic uses "any" for required
+
+    if isinstance(tool_choice, Mapping):
+        return dict(tool_choice)
 
     # Must be a Tool object
     if isinstance(tool_choice, Tool):
@@ -326,32 +331,23 @@ def convert_tools(tools: Sequence[Tool | ToolSchema]) -> List[ToolParam]:
             assert isinstance(tool, dict)
             tool_schema = tool
 
-        # Convert parameters to match Anthropic's schema format
+        # Preserve the supported JSON Schema keywords used by Anthropic's input_schema.
         tool_params: Dict[str, Any] = {}
         if "parameters" in tool_schema:
-            params = tool_schema["parameters"]
+            params = cast(Mapping[str, Any], tool_schema["parameters"])
+            for key in ("type", "properties", "required", "additionalProperties", "$defs", "definitions"):
+                if key in params:
+                    tool_params[key] = params[key]
+            tool_params.setdefault("type", "object")
 
-            # Transfer properties
-            if "properties" in params:
-                tool_params["properties"] = params["properties"]
-
-            # Transfer required fields
-            if "required" in params:
-                tool_params["required"] = params["required"]
-
-            # Handle schema type
-            if "type" in params:
-                tool_params["type"] = params["type"]
-            else:
-                tool_params["type"] = "object"
-
-        result.append(
-            ToolParam(
-                name=tool_schema["name"],
-                input_schema=tool_params,
-                description=tool_schema.get("description", ""),
-            )
-        )
+        tool_param: Dict[str, Any] = {
+            "name": tool_schema["name"],
+            "input_schema": tool_params,
+            "description": tool_schema.get("description", ""),
+        }
+        if "strict" in tool_schema:
+            tool_param["strict"] = tool_schema["strict"]
+        result.append(cast(ToolParam, tool_param))
 
         # Check if the tool has a valid name
         assert_valid_name(tool_schema["name"])
@@ -554,7 +550,7 @@ class BaseAnthropicChatCompletionClient(ChatCompletionClient):
         messages: Sequence[LLMMessage],
         *,
         tools: Sequence[Tool | ToolSchema] = [],
-        tool_choice: Tool | Literal["auto", "required", "none"] = "auto",
+        tool_choice: Tool | Literal["auto", "required", "none"] | Mapping[str, Any] | None = None,
         json_output: Optional[bool | type[BaseModel]] = None,
         extra_create_args: Mapping[str, Any] = {},
         cancellation_token: Optional[CancellationToken] = None,
@@ -562,6 +558,10 @@ class BaseAnthropicChatCompletionClient(ChatCompletionClient):
         # Copy create args and update with extra args
         create_args = self._create_args.copy()
         create_args.update(extra_create_args)
+        if tool_choice is None:
+            configured_tool_choice = create_args.get("tool_choice")
+            tool_choice = configured_tool_choice if configured_tool_choice is not None else "auto"
+        assert tool_choice is not None
 
         # Check for vision capability if images are present
         if self.model_info["vision"] is False:
@@ -767,7 +767,7 @@ class BaseAnthropicChatCompletionClient(ChatCompletionClient):
         messages: Sequence[LLMMessage],
         *,
         tools: Sequence[Tool | ToolSchema] = [],
-        tool_choice: Tool | Literal["auto", "required", "none"] = "auto",
+        tool_choice: Tool | Literal["auto", "required", "none"] | Mapping[str, Any] | None = None,
         json_output: Optional[bool | type[BaseModel]] = None,
         extra_create_args: Mapping[str, Any] = {},
         cancellation_token: Optional[CancellationToken] = None,
@@ -779,6 +779,10 @@ class BaseAnthropicChatCompletionClient(ChatCompletionClient):
         # Copy create args and update with extra args
         create_args = self._create_args.copy()
         create_args.update(extra_create_args)
+        if tool_choice is None:
+            configured_tool_choice = create_args.get("tool_choice")
+            tool_choice = configured_tool_choice if configured_tool_choice is not None else "auto"
+        assert tool_choice is not None
 
         # Check for vision capability if images are present
         if self.model_info["vision"] is False:
